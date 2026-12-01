@@ -1,0 +1,10 @@
+.DS_Store
+__pycache__/
+*.pyc
+target/
+node_modules/
+.wrangler/
+.dev.vars
+.env
+.env.local
+dist/
