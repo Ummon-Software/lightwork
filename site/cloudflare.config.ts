@@ -7,10 +7,10 @@ export default defineConfig({
 		compatibilityDate: "2026-11-23",
 		entrypoint,
 		env: {
-			APPLE_TEAM_ID: bindings.text("TEAMID0000"),
-			DEMATRIXED_BUNDLE_ID: bindings.text("com.dematrixed.app"),
-			MORRAL_BUNDLE_ID: bindings.text("app.morral.ios"),
-			GUSTON_BUNDLE_ID: bindings.text("studio.guston.app"),
+			APPLE_TEAM_ID: bindings.text("H4UDB4TV86"),
+			DEMATRIXED_BUNDLE_IDS: bindings.text("com.ummon.dematrixed,com.dematrixed.app"),
+			MORRAL_BUNDLE_IDS: bindings.text("app.morral.ios"),
+			GUSTON_BUNDLE_IDS: bindings.text("dev.guston.sketch"),
 		},
 	},
 });

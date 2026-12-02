@@ -1,7 +1,6 @@
 export interface IdEnv {
 	DB: D1Database;
 	ISSUER_ORIGIN?: string;
-	DEV_AUTH_ENABLED?: string;
 	KEY_ENCRYPTION_KEY?: string;
 	SIGNING_KEY_ROTATE_MS?: string;
 	SIGNING_KEY_VERIFY_GRACE_MS?: string;
@@ -38,6 +37,14 @@ export function resolveIssuer(request: Request, env: IdEnv): string {
 
 export function cleanNul(s: string): string {
 	return s.replace(/\0/g, "");
+}
+
+export function hasControlChars(s: string): boolean {
+	for (let i = 0; i < s.length; i++) {
+		const code = s.charCodeAt(i);
+		if (code < 0x20 || code === 0x7f) return true;
+	}
+	return false;
 }
 
 export function jsonResponse(

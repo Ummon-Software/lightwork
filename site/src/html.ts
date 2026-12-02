@@ -9,21 +9,36 @@ function escapeHtml(text: string): string {
 		.replace(/'/g, "&#39;");
 }
 
-const SECURITY_HEADERS: Record<string, string> = {
-	"content-type": "text/html; charset=utf-8",
-	"cache-control": "no-store",
-	"x-robots-tag": "noindex, nofollow",
-	"referrer-policy": "no-referrer",
-	"x-frame-options": "DENY",
-	"content-security-policy":
-		"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
-};
+/**
+ * Static client-side script that validates `window.location.hash` strictly
+ * against `#t=<timestamp>` (Morral thing) or `#m=<n>` (Morral review) and
+ * preserves valid fragments on the native app-scheme handoff link.
+ */
+export const FRAGMENT_HANDOFF_SCRIPT = `(function(){var a=document.getElementById("open-app");if(!a)return;var k=a.getAttribute("data-frag-kind");var h=window.location.hash||"";if(!h||h.length>64)return;if(k==="moment"){if(/^#m=(0|[1-9]\\d{0,9})$/.test(h)){a.setAttribute("href",a.getAttribute("href")+h);}}else if(k==="timestamp"){var m=/^#t=(?:(\\d{1,3}):)?(?:([0-5]?\\d):)?([0-5]?\\d|\\d{1,6})(?:\\.(\\d{1,3}))?$/.exec(h);if(m&&(!m[1]||m[2])){a.setAttribute("href",a.getAttribute("href")+h);}}})();`;
 
-export function renderUniversalLinkFallback(link: ParsedUniversalLink): Response {
+let cachedScriptHashPromise: Promise<string> | null = null;
+
+async function getFragmentScriptCspHash(): Promise<string> {
+	if (!cachedScriptHashPromise) {
+		cachedScriptHashPromise = (async () => {
+			const digest = await crypto.subtle.digest(
+				"SHA-256",
+				new TextEncoder().encode(FRAGMENT_HANDOFF_SCRIPT),
+			);
+			let bin = "";
+			for (const b of new Uint8Array(digest)) bin += String.fromCharCode(b);
+			return `sha256-${btoa(bin)}`;
+		})();
+	}
+	return cachedScriptHashPromise;
+}
+
+export async function renderUniversalLinkFallback(link: ParsedUniversalLink): Promise<Response> {
 	const safeApp = escapeHtml(link.appDisplayName);
 	const safeLabel = escapeHtml(link.resourceLabel);
-	const safeAlias = escapeHtml(link.aliasUrl);
+	const safeNative = escapeHtml(link.nativeUrl);
 	const accent = link.accentColor;
+	const scriptHash = await getFragmentScriptCspHash();
 
 	const html = `<!doctype html>
 <html lang="en">
@@ -49,15 +64,23 @@ export function renderUniversalLinkFallback(link: ParsedUniversalLink): Response
     <div class="accent"></div>
     <h1>Open ${safeLabel} in ${safeApp}</h1>
     <p>This Lightwork Universal Link opens directly in ${safeApp} when installed. Private content is never previewed on the web.</p>
-    <a class="cta" href="${safeAlias}">Open in ${safeApp}</a>
+    <a id="open-app" class="cta" data-frag-kind="${link.allowedFragmentKind}" href="${safeNative}">Open in ${safeApp}</a>
     <p class="note">If ${safeApp} did not launch automatically, install it from lightwork.run or copy this link and paste it directly inside the app.</p>
   </main>
+  <script>${FRAGMENT_HANDOFF_SCRIPT}</script>
 </body>
 </html>`;
 
 	return new Response(html, {
 		status: 200,
-		headers: SECURITY_HEADERS,
+		headers: {
+			"content-type": "text/html; charset=utf-8",
+			"cache-control": "no-store",
+			"x-robots-tag": "noindex, nofollow",
+			"referrer-policy": "no-referrer",
+			"x-frame-options": "DENY",
+			"content-security-policy": `default-src 'none'; style-src 'unsafe-inline'; script-src '${scriptHash}'; base-uri 'none'; frame-ancestors 'none'`,
+		},
 	});
 }
 

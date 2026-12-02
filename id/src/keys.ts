@@ -8,6 +8,13 @@ const ENC_PREFIX = "enc:v1:";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+export class KeyConfigError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "KeyConfigError";
+	}
+}
+
 export interface PublicJwk {
 	kty: "EC";
 	crv: "P-256";
@@ -39,19 +46,25 @@ function parsePositiveMs(raw: string | undefined, fallback: number): number {
 	return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
-async function importWrapKey(env: IdEnv): Promise<CryptoKey | null> {
+async function requireWrapKey(env: IdEnv): Promise<CryptoKey> {
 	const raw = env.KEY_ENCRYPTION_KEY?.trim();
-	if (!raw) return null;
-	const bytes = base64UrlDecode(raw);
+	if (!raw) {
+		throw new KeyConfigError("KEY_ENCRYPTION_KEY is required");
+	}
+	let bytes: Uint8Array;
+	try {
+		bytes = base64UrlDecode(raw);
+	} catch {
+		throw new KeyConfigError("KEY_ENCRYPTION_KEY is not valid base64url");
+	}
 	if (bytes.length !== 32) {
-		throw new Error("KEY_ENCRYPTION_KEY must be 32 bytes base64url-encoded");
+		throw new KeyConfigError("KEY_ENCRYPTION_KEY must be 32 bytes base64url-encoded");
 	}
 	return crypto.subtle.importKey("raw", bytes, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
 }
 
 async function sealPrivateJwk(env: IdEnv, jwkJson: string): Promise<string> {
-	const wrapKey = await importWrapKey(env);
-	if (!wrapKey) return jwkJson;
+	const wrapKey = await requireWrapKey(env);
 	const iv = new Uint8Array(12);
 	crypto.getRandomValues(iv);
 	const cipher = await crypto.subtle.encrypt(
@@ -64,16 +77,13 @@ async function sealPrivateJwk(env: IdEnv, jwkJson: string): Promise<string> {
 
 async function unsealPrivateJwk(env: IdEnv, stored: string): Promise<JsonWebKey> {
 	if (!stored.startsWith(ENC_PREFIX)) {
-		return JSON.parse(stored) as JsonWebKey;
+		throw new KeyConfigError("refusing to load unwrapped plaintext signing key from D1");
 	}
-	const wrapKey = await importWrapKey(env);
-	if (!wrapKey) {
-		throw new Error("KEY_ENCRYPTION_KEY is required to decrypt stored signing key");
-	}
+	const wrapKey = await requireWrapKey(env);
 	const rest = stored.slice(ENC_PREFIX.length);
 	const dot = rest.indexOf(".");
 	if (dot <= 0) {
-		throw new Error("malformed encrypted signing key");
+		throw new KeyConfigError("malformed encrypted signing key");
 	}
 	const iv = base64UrlDecode(rest.slice(0, dot));
 	const cipher = base64UrlDecode(rest.slice(dot + 1));
@@ -82,6 +92,9 @@ async function unsealPrivateJwk(env: IdEnv, stored: string): Promise<JsonWebKey>
 }
 
 async function generateAndStoreSigningKey(env: IdEnv, now: number): Promise<ActiveSigningKey> {
+	// Fail closed BEFORE generating key material if encryption key is absent.
+	await requireWrapKey(env);
+
 	const pair = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
 		"sign",
 		"verify",
@@ -123,7 +136,13 @@ async function generateAndStoreSigningKey(env: IdEnv, now: number): Promise<Acti
 	return { kid, privateKey: pair.privateKey, publicJwk };
 }
 
+/**
+ * Returns the active ES256 signing key, rotating automatically past `rotate_after`.
+ * Strictly requires `KEY_ENCRYPTION_KEY` and refuses any plaintext private JWK row.
+ */
 export async function getActiveSigningKey(env: IdEnv, now = Date.now()): Promise<ActiveSigningKey> {
+	await requireWrapKey(env);
+
 	const current = await env.DB.prepare(
 		`SELECT kid, public_jwk_json, private_jwk_json, status, rotate_after, expires_at
 		 FROM signing_keys
@@ -161,10 +180,11 @@ export async function getActiveSigningKey(env: IdEnv, now = Date.now()): Promise
 	return generateAndStoreSigningKey(env, now);
 }
 
+/**
+ * Strictly read-only public JWKS query: never mutates or generates keys as a
+ * side effect of an unauthenticated public GET request.
+ */
 export async function getPublicJwks(env: IdEnv, now = Date.now()): Promise<PublicJwk[]> {
-	// Ensure at least one active signing key exists and stale keys are rotated.
-	await getActiveSigningKey(env, now);
-
 	const rows = await env.DB.prepare(
 		`SELECT public_jwk_json
 		 FROM signing_keys

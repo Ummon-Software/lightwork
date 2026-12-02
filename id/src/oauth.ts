@@ -1,8 +1,8 @@
 import {
 	findOAuthClient,
 	isRedirectUriAllowed,
-	isValidCodeChallenge,
 	isValidCodeVerifier,
+	isValidS256CodeChallenge,
 	normalizeScopes,
 } from "./clients.ts";
 import {
@@ -12,7 +12,7 @@ import {
 	sha256Hex,
 	signEs256Jwt,
 } from "./crypto.ts";
-import { jsonResponse, oauthError, resolveIssuer, type IdEnv } from "./env.ts";
+import { hasControlChars, jsonResponse, oauthError, resolveIssuer, type IdEnv } from "./env.ts";
 import { renderProviderChooserHtml } from "./html.ts";
 import { getActiveSigningKey, getPublicJwks } from "./keys.ts";
 import {
@@ -27,15 +27,23 @@ import { findOrCreateLightworkUser, getUserById } from "./users.ts";
 
 const bodyDecoder = new TextDecoder();
 
+const AUTH_REQUEST_TTL_MS = 10 * 60 * 1000;
+const AUTH_CODE_TTL_MS = 5 * 60 * 1000;
+const ID_TOKEN_TTL_SEC = 10 * 60;
+const ACCESS_TOKEN_TTL_SEC = 10 * 60;
+
 async function readFormUrlEncoded(request: Request): Promise<URLSearchParams> {
 	const raw = bodyDecoder.decode(await request.arrayBuffer());
 	return new URLSearchParams(raw);
 }
 
-const AUTH_REQUEST_TTL_MS = 10 * 60 * 1000;
-const AUTH_CODE_TTL_MS = 5 * 60 * 1000;
-const ID_TOKEN_TTL_SEC = 10 * 60;
-const ACCESS_TOKEN_TTL_SEC = 10 * 60;
+export async function sweepExpiredRecords(env: IdEnv, now = Date.now()): Promise<void> {
+	await env.DB.batch([
+		env.DB.prepare("DELETE FROM auth_requests WHERE expires_at <= ?").bind(now),
+		env.DB.prepare("DELETE FROM auth_codes WHERE expires_at <= ?").bind(now),
+		env.DB.prepare("DELETE FROM access_tokens WHERE expires_at <= ?").bind(now),
+	]);
+}
 
 export function handleOpenIdConfiguration(request: Request, env: IdEnv): Response {
 	const issuer = resolveIssuer(request, env);
@@ -51,7 +59,7 @@ export function handleOpenIdConfiguration(request: Request, env: IdEnv): Respons
 			subject_types_supported: ["public"],
 			id_token_signing_alg_values_supported: ["ES256"],
 			scopes_supported: ["openid", "profile", "email"],
-			token_endpoint_auth_methods_supported: ["none", "client_secret_post"],
+			token_endpoint_auth_methods_supported: ["none", "client_secret_basic", "client_secret_post"],
 			code_challenge_methods_supported: ["S256"],
 			claims_supported: [
 				"sub",
@@ -142,17 +150,41 @@ async function startUpstreamRedirect(
 	return Response.redirect(dest, 302);
 }
 
+async function readAuthorizeParams(request: Request): Promise<URLSearchParams | null> {
+	if (request.method === "GET") {
+		return new URL(request.url).searchParams;
+	}
+	if (request.method === "POST") {
+		const ct = (request.headers.get("content-type") ?? "").toLowerCase();
+		if (!ct.includes("application/x-www-form-urlencoded")) {
+			return null;
+		}
+		return readFormUrlEncoded(request);
+	}
+	return null;
+}
+
 export async function handleAuthorize(request: Request, env: IdEnv): Promise<Response> {
-	const url = new URL(request.url);
-	const clientId = (url.searchParams.get("client_id") ?? "").trim();
-	const redirectUri = (url.searchParams.get("redirect_uri") ?? "").trim();
-	const responseType = (url.searchParams.get("response_type") ?? "").trim();
-	const rawScope = (url.searchParams.get("scope") ?? "openid").trim();
-	const state = (url.searchParams.get("state") ?? "").trim();
-	const nonce = (url.searchParams.get("nonce") ?? "").trim() || null;
-	const codeChallenge = (url.searchParams.get("code_challenge") ?? "").trim();
-	const codeChallengeMethod = (url.searchParams.get("code_challenge_method") ?? "").trim();
-	const providerHintRaw = url.searchParams.get("provider");
+	const params = await readAuthorizeParams(request);
+	if (!params) {
+		return oauthError(
+			"invalid_request",
+			"authorize request must be GET or form-urlencoded POST",
+			400,
+		);
+	}
+
+	// Preserve opaque parameters verbatim without trimming.
+	const clientId = params.get("client_id") ?? "";
+	const redirectUri = params.get("redirect_uri") ?? "";
+	const responseType = params.get("response_type") ?? "";
+	const rawScope = params.get("scope") ?? "openid";
+	const state = params.get("state") ?? "";
+	const rawNonce = params.get("nonce");
+	const nonce = rawNonce !== null && rawNonce.length > 0 ? rawNonce : null;
+	const codeChallenge = params.get("code_challenge") ?? "";
+	const codeChallengeMethod = params.get("code_challenge_method") ?? "";
+	const providerHintRaw = params.get("provider");
 
 	// Validate client_id and redirect_uri BEFORE redirecting any error.
 	const client = await findOAuthClient(env, clientId);
@@ -166,7 +198,7 @@ export async function handleAuthorize(request: Request, env: IdEnv): Promise<Res
 			400,
 		);
 	}
-	if (!state || state.length > 512) {
+	if (!state || state.length > 512 || hasControlChars(state)) {
 		return oauthError("invalid_request", "state is required (1..512 chars)", 400);
 	}
 	if (responseType !== "code") {
@@ -186,24 +218,26 @@ export async function handleAuthorize(request: Request, env: IdEnv): Promise<Res
 			"scope must include openid and only openid/profile/email",
 		);
 	}
-	if (codeChallengeMethod !== "S256" || !isValidCodeChallenge(codeChallenge)) {
+	if (codeChallengeMethod !== "S256" || !isValidS256CodeChallenge(codeChallenge)) {
 		return redirectWithOAuthError(
 			redirectUri,
 			state,
 			"invalid_request",
-			"PKCE S256 code_challenge is required",
+			"canonical 43-char PKCE S256 code_challenge is required",
 		);
 	}
-	if (nonce && nonce.length > 512) {
+	if (nonce && (nonce.length > 512 || hasControlChars(nonce))) {
 		return redirectWithOAuthError(
 			redirectUri,
 			state,
 			"invalid_request",
-			"nonce exceeds 512 characters",
+			"nonce is invalid or exceeds 512 characters",
 		);
 	}
 
 	const now = Date.now();
+	await env.DB.prepare("DELETE FROM auth_requests WHERE expires_at <= ?").bind(now).run();
+
 	const requestId = randomToken("lwr_", 24);
 	await env.DB.prepare(
 		`INSERT INTO auth_requests
@@ -254,11 +288,11 @@ export async function handleAuthorizeProviderChoice(
 	env: IdEnv,
 ): Promise<Response> {
 	const url = new URL(request.url);
-	const requestId = (url.searchParams.get("request_id") ?? "").trim();
+	const requestId = url.searchParams.get("request_id") ?? "";
 	const provider = parseUpstreamProvider(
 		(url.searchParams.get("provider") ?? "").trim().toLowerCase(),
 	);
-	if (!requestId || !provider) {
+	if (!requestId || hasControlChars(requestId) || !provider) {
 		return oauthError("invalid_request", "request_id and valid provider are required", 400);
 	}
 
@@ -299,20 +333,20 @@ export async function handleUpstreamCallback(
 	let appleUserJson: string | null = null;
 
 	if (request.method === "POST") {
-		const ct = request.headers.get("content-type") ?? "";
+		const ct = (request.headers.get("content-type") ?? "").toLowerCase();
 		if (!ct.includes("application/x-www-form-urlencoded")) {
 			return oauthError("invalid_request", "expected form-encoded callback", 400);
 		}
 		const form = await readFormUrlEncoded(request);
-		state = (form.get("state") ?? "").trim();
-		code = (form.get("code") ?? "").trim();
-		upstreamError = (form.get("error") ?? "").trim();
+		state = form.get("state") ?? "";
+		code = form.get("code") ?? "";
+		upstreamError = form.get("error") ?? "";
 		appleUserJson = form.get("user");
 	} else {
 		const url = new URL(request.url);
-		state = (url.searchParams.get("state") ?? "").trim();
-		code = (url.searchParams.get("code") ?? "").trim();
-		upstreamError = (url.searchParams.get("error") ?? "").trim();
+		state = url.searchParams.get("state") ?? "";
+		code = url.searchParams.get("code") ?? "";
+		upstreamError = url.searchParams.get("error") ?? "";
 	}
 
 	if (!state) {
@@ -386,7 +420,7 @@ export async function handleUpstreamCallback(
 	return Response.redirect(target.toString(), 302);
 }
 
-async function issueAuthCode(
+export async function issueAuthCode(
 	env: IdEnv,
 	params: {
 		userId: string;
@@ -440,6 +474,22 @@ async function parseTokenParams(request: Request): Promise<Record<string, string
 	return null;
 }
 
+function parseBasicClientAuth(request: Request): { clientId: string; clientSecret: string } | null {
+	const auth = request.headers.get("authorization");
+	if (!auth || !auth.startsWith("Basic ")) return null;
+	try {
+		const decoded = atob(auth.slice("Basic ".length).trim());
+		const sep = decoded.indexOf(":");
+		if (sep < 0) return null;
+		return {
+			clientId: decodeURIComponent(decoded.slice(0, sep)),
+			clientSecret: decodeURIComponent(decoded.slice(sep + 1)),
+		};
+	} catch {
+		return null;
+	}
+}
+
 interface AuthCodeRow {
 	user_id: string;
 	client_id: string;
@@ -455,7 +505,7 @@ export async function handleToken(request: Request, env: IdEnv): Promise<Respons
 		return oauthError("invalid_request", "token request must be form-urlencoded or JSON", 400);
 	}
 
-	const grantType = (params.grant_type ?? "").trim();
+	const grantType = params.grant_type ?? "";
 	if (grantType !== "authorization_code") {
 		return oauthError(
 			"unsupported_grant_type",
@@ -464,11 +514,22 @@ export async function handleToken(request: Request, env: IdEnv): Promise<Respons
 		);
 	}
 
-	const code = (params.code ?? "").trim();
-	const clientId = (params.client_id ?? "").trim();
-	const clientSecret = (params.client_secret ?? "").trim();
-	const redirectUri = (params.redirect_uri ?? "").trim();
-	const codeVerifier = (params.code_verifier ?? "").trim();
+	const basic = parseBasicClientAuth(request);
+	const bodyClientId = params.client_id ?? "";
+	const bodyClientSecret = params.client_secret ?? "";
+	if (basic && bodyClientId && basic.clientId !== bodyClientId) {
+		return oauthError(
+			"invalid_client",
+			"conflicting client_id in Basic auth and request body",
+			401,
+		);
+	}
+	const clientId = basic?.clientId ?? bodyClientId;
+	const clientSecret = basic?.clientSecret ?? bodyClientSecret;
+
+	const code = params.code ?? "";
+	const redirectUri = params.redirect_uri ?? "";
+	const codeVerifier = params.code_verifier ?? "";
 
 	if (!code || !clientId || !redirectUri || !isValidCodeVerifier(codeVerifier)) {
 		return oauthError(
@@ -482,9 +543,14 @@ export async function handleToken(request: Request, env: IdEnv): Promise<Respons
 	if (!client) {
 		return oauthError("invalid_client", "unknown or disabled client_id", 401);
 	}
-	if (client.clientSecretHash) {
+	if (client.clientType === "confidential") {
+		if (!client.clientSecretHash) {
+			return oauthError("invalid_client", "confidential client secret is not provisioned", 401);
+		}
 		if (!clientSecret) {
-			return oauthError("invalid_client", "client_secret is required", 401);
+			return oauthError("invalid_client", "client_secret is required", 401, {
+				"www-authenticate": 'Basic realm="lightwork-id"',
+			});
 		}
 		const providedHash = await sha256Hex(clientSecret);
 		if (!constantTimeEqual(providedHash, client.clientSecretHash)) {
@@ -494,43 +560,59 @@ export async function handleToken(request: Request, env: IdEnv): Promise<Respons
 
 	const now = Date.now();
 	const codeHash = await sha256Hex(code);
-	const row = await env.DB.prepare(
-		`DELETE FROM auth_codes
-		 WHERE code_hash = ? AND expires_at > ?
-		 RETURNING user_id, client_id, redirect_uri, scope, code_challenge, nonce`,
+
+	// Step 1: Read and validate all bindings BEFORE consuming the auth code so an
+	// attacker or buggy caller with a bad verifier cannot burn a legitimate code.
+	const candidate = await env.DB.prepare(
+		`SELECT user_id, client_id, redirect_uri, scope, code_challenge, nonce
+		 FROM auth_codes
+		 WHERE code_hash = ? AND expires_at > ?`,
 	)
 		.bind(codeHash, now)
 		.first<AuthCodeRow>();
 
-	if (!row) {
+	if (!candidate) {
 		return oauthError(
 			"invalid_grant",
 			"authorization code is invalid, already used, or expired",
 			400,
 		);
 	}
-	if (row.client_id !== client.clientId) {
+	if (candidate.client_id !== client.clientId) {
 		return oauthError(
 			"invalid_grant",
 			"authorization code was issued to a different client_id",
 			400,
 		);
 	}
-	if (row.redirect_uri !== redirectUri) {
+	if (candidate.redirect_uri !== redirectUri) {
 		return oauthError("invalid_grant", "redirect_uri mismatch", 400);
 	}
 
 	const computedChallenge = await pkceS256Challenge(codeVerifier);
-	if (!constantTimeEqual(computedChallenge, row.code_challenge)) {
+	if (!constantTimeEqual(computedChallenge, candidate.code_challenge)) {
 		return oauthError("invalid_grant", "PKCE code_verifier mismatch", 400);
 	}
 
-	const user = await getUserById(env, row.user_id);
+	// Step 2: Atomically consume the validated auth code with guarded predicates.
+	const consumed = await env.DB.prepare(
+		`DELETE FROM auth_codes
+		 WHERE code_hash = ? AND client_id = ? AND redirect_uri = ? AND expires_at > ?
+		 RETURNING user_id, client_id, redirect_uri, scope, code_challenge, nonce`,
+	)
+		.bind(codeHash, client.clientId, redirectUri, now)
+		.first<AuthCodeRow>();
+
+	if (!consumed) {
+		return oauthError("invalid_grant", "authorization code was already redeemed or expired", 400);
+	}
+
+	const user = await getUserById(env, consumed.user_id);
 	if (!user) {
 		return oauthError("invalid_grant", "user no longer exists", 400);
 	}
 
-	const scopes = new Set(row.scope.split(" "));
+	const scopes = new Set(consumed.scope.split(" "));
 	const issuer = resolveIssuer(request, env);
 	const nowSec = Math.floor(now / 1000);
 	const signingKey = await getActiveSigningKey(env, now);
@@ -543,8 +625,8 @@ export async function handleToken(request: Request, env: IdEnv): Promise<Respons
 		iat: nowSec,
 		exp: nowSec + ID_TOKEN_TTL_SEC,
 	};
-	if (row.nonce) {
-		idClaims.nonce = row.nonce;
+	if (consumed.nonce) {
+		idClaims.nonce = consumed.nonce;
 	}
 	if (scopes.has("email")) {
 		if (user.email !== null) idClaims.email = user.email;
@@ -563,40 +645,53 @@ export async function handleToken(request: Request, env: IdEnv): Promise<Respons
 
 	const accessToken = randomToken("lwat_", 32);
 	const accessTokenHash = await sha256Hex(accessToken);
-	await env.DB.prepare(
-		`INSERT INTO access_tokens
-		   (token_hash, user_id, client_id, scope, created_at, expires_at)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
-	)
-		.bind(
+	await env.DB.batch([
+		env.DB.prepare("DELETE FROM auth_codes WHERE expires_at <= ?").bind(now),
+		env.DB.prepare("DELETE FROM access_tokens WHERE expires_at <= ?").bind(now),
+		env.DB.prepare(
+			`INSERT INTO access_tokens
+			   (token_hash, user_id, client_id, scope, created_at, expires_at)
+			 VALUES (?, ?, ?, ?, ?, ?)`,
+		).bind(
 			accessTokenHash,
 			user.id,
 			client.clientId,
-			row.scope,
+			consumed.scope,
 			now,
 			now + ACCESS_TOKEN_TTL_SEC * 1000,
-		)
-		.run();
+		),
+	]);
 
 	return jsonResponse({
 		access_token: accessToken,
 		token_type: "Bearer",
 		expires_in: ACCESS_TOKEN_TTL_SEC,
-		scope: row.scope,
+		scope: consumed.scope,
 		id_token: idToken,
 	});
 }
 
-export async function handleUserInfo(request: Request, env: IdEnv): Promise<Response> {
+async function extractUserInfoBearerToken(request: Request): Promise<string | null> {
 	const auth = request.headers.get("authorization") ?? "";
-	if (!auth.startsWith("Bearer ")) {
-		return oauthError("invalid_token", "Bearer access token required", 401, {
-			"www-authenticate": 'Bearer error="invalid_token"',
-		});
+	if (auth.startsWith("Bearer ")) {
+		const token = auth.slice("Bearer ".length).trim();
+		return token || null;
 	}
-	const token = auth.slice("Bearer ".length).trim();
+	if (request.method === "POST") {
+		const ct = (request.headers.get("content-type") ?? "").toLowerCase();
+		if (ct.includes("application/x-www-form-urlencoded")) {
+			const form = await readFormUrlEncoded(request);
+			const token = form.get("access_token") ?? "";
+			return token || null;
+		}
+	}
+	return null;
+}
+
+export async function handleUserInfo(request: Request, env: IdEnv): Promise<Response> {
+	const token = await extractUserInfoBearerToken(request);
 	if (!token) {
-		return oauthError("invalid_token", "empty Bearer token", 401, {
+		return oauthError("invalid_token", "Bearer access token required", 401, {
 			"www-authenticate": 'Bearer error="invalid_token"',
 		});
 	}
@@ -633,105 +728,4 @@ export async function handleUserInfo(request: Request, env: IdEnv): Promise<Resp
 	}
 
 	return jsonResponse(claims);
-}
-
-interface DevAuthorizeRequest {
-	client_id?: string;
-	redirect_uri?: string;
-	code_challenge?: string;
-	code_challenge_method?: string;
-	state?: string;
-	nonce?: string;
-	scope?: string;
-	email?: string;
-	email_verified?: boolean;
-	name?: string;
-	picture?: string | null;
-	subject?: string;
-}
-
-/**
- * Strictly dev-only OIDC authorization helper for local automated E2E tests across
- * Guston, Morral, and Dematrixed. Returns 404 whenever DEV_AUTH_ENABLED !== "true".
- */
-export async function handleDevAuthorize(request: Request, env: IdEnv): Promise<Response> {
-	if (env.DEV_AUTH_ENABLED !== "true") {
-		return jsonResponse({ error: "not_found" }, 404);
-	}
-
-	const body = (await request.json().catch(() => null)) as DevAuthorizeRequest | null;
-	if (!body || typeof body !== "object") {
-		return oauthError("invalid_request", "JSON body is required", 400);
-	}
-
-	const clientId = (body.client_id ?? "").trim();
-	const redirectUri = (body.redirect_uri ?? "").trim();
-	const codeChallenge = (body.code_challenge ?? "").trim();
-	const challengeMethod = (body.code_challenge_method ?? "S256").trim();
-	const state = (body.state ?? randomToken("st_", 12)).trim();
-	const nonce = body.nonce?.trim() || null;
-	const scope = normalizeScopes(body.scope ?? "openid profile email");
-
-	const client = await findOAuthClient(env, clientId);
-	if (!client) {
-		return oauthError("invalid_client", "unknown or disabled client_id", 400);
-	}
-	if (!isRedirectUriAllowed(client, redirectUri)) {
-		return oauthError(
-			"invalid_redirect_uri",
-			"redirect_uri is not allowlisted for this client",
-			400,
-		);
-	}
-	if (!scope) {
-		return oauthError(
-			"invalid_scope",
-			"scope must include openid and only openid/profile/email",
-			400,
-		);
-	}
-	if (challengeMethod !== "S256" || !isValidCodeChallenge(codeChallenge)) {
-		return oauthError("invalid_request", "PKCE S256 code_challenge is required", 400);
-	}
-
-	const email = body.email?.trim().toLowerCase() || null;
-	const emailVerified = body.email_verified === true;
-	const subject = (body.subject?.trim() || email || "dev-user").toLowerCase();
-	const name = body.name?.trim() || (email ? (email.split("@")[0] ?? "Dev User") : "Dev User");
-	const picture = body.picture?.trim() || null;
-
-	const now = Date.now();
-	const user = await findOrCreateLightworkUser(
-		env,
-		{
-			provider: "dev",
-			subject,
-			email,
-			emailVerified,
-			name,
-			picture,
-		},
-		now,
-	);
-
-	const code = await issueAuthCode(env, {
-		userId: user.id,
-		clientId: client.clientId,
-		redirectUri,
-		scope,
-		codeChallenge,
-		nonce,
-		now,
-	});
-
-	const callbackTarget = new URL(redirectUri);
-	callbackTarget.searchParams.set("code", code);
-	callbackTarget.searchParams.set("state", state);
-
-	return jsonResponse({
-		code,
-		state,
-		sub: user.id,
-		redirect_uri: callbackTarget.toString(),
-	});
 }

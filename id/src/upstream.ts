@@ -281,7 +281,13 @@ async function exchangeGoogle(
 	if (!tokenBody.id_token) {
 		throw new Error(tokenBody.error || "google_missing_id_token");
 	}
-	const verified = await verifyOidcJwks(tokenBody.id_token, cfg.issuers, cfg.jwksUrl, cfg.clientId);
+	const verified = await verifyOidcJwks(
+		tokenBody.id_token,
+		cfg.issuers,
+		cfg.jwksUrl,
+		cfg.clientId,
+		["RS256", "ES256"],
+	);
 	if (!expectedNonce || !verified.nonce || !constantTimeEqual(expectedNonce, verified.nonce)) {
 		throw new Error("google_nonce_mismatch");
 	}
@@ -362,7 +368,13 @@ async function exchangeApple(
 	if (!tokenBody.id_token) {
 		throw new Error(tokenBody.error || "apple_missing_id_token");
 	}
-	const verified = await verifyOidcJwks(tokenBody.id_token, cfg.issuers, cfg.jwksUrl, cfg.clientId);
+	const verified = await verifyOidcJwks(
+		tokenBody.id_token,
+		cfg.issuers,
+		cfg.jwksUrl,
+		cfg.clientId,
+		["RS256"],
+	);
 	if (!expectedNonce || !verified.nonce || !constantTimeEqual(expectedNonce, verified.nonce)) {
 		throw new Error("apple_nonce_mismatch");
 	}
@@ -373,10 +385,7 @@ async function exchangeApple(
 		subject: verified.subject,
 		email: verified.email || null,
 		emailVerified: Boolean(verified.email && verified.emailVerified),
-		name:
-			appleName ||
-			verified.name ||
-			(verified.email ? (verified.email.split("@")[0] ?? "Apple User") : "Apple User"),
+		name: appleName || verified.name || "",
 		picture: null,
 	};
 }

@@ -1,9 +1,10 @@
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vite-plus/test";
+import { FRAGMENT_HANDOFF_SCRIPT } from "../src/html.ts";
 import worker from "../src/index.ts";
 
 describe("lightwork.run Universal Links Worker", () => {
-	it("serves apple-app-site-association with configurable Apple Team ID", async () => {
+	it("serves apple-app-site-association with real signed bundle IDs and configurable Team ID", async () => {
 		const resp = await SELF.fetch("https://lightwork.run/.well-known/apple-app-site-association");
 		expect(resp.status).toBe(200);
 		expect(resp.headers.get("content-type")).toContain("application/json");
@@ -17,15 +18,15 @@ describe("lightwork.run Universal Links Worker", () => {
 		};
 		expect(aasa.applinks.details).toHaveLength(3);
 		expect(aasa.applinks.details[0]).toMatchObject({
-			appIDs: ["TEAMID0000.com.dematrixed.app"],
+			appIDs: ["H4UDB4TV86.com.ummon.dematrixed", "H4UDB4TV86.com.dematrixed.app"],
 			components: [{ "/": "/r/dematrixed/*" }],
 		});
 		expect(aasa.applinks.details[1]).toMatchObject({
-			appIDs: ["TEAMID0000.app.morral.ios"],
+			appIDs: ["H4UDB4TV86.app.morral.ios"],
 			components: [{ "/": "/r/morral/*" }],
 		});
 		expect(aasa.applinks.details[2]).toMatchObject({
-			appIDs: ["TEAMID0000.studio.guston.app"],
+			appIDs: ["H4UDB4TV86.dev.guston.sketch"],
 			components: [{ "/": "/r/guston/*" }],
 		});
 
@@ -33,61 +34,84 @@ describe("lightwork.run Universal Links Worker", () => {
 			new Request("https://lightwork.run/.well-known/apple-app-site-association"),
 			{
 				APPLE_TEAM_ID: "ABC123XYZ9",
-				GUSTON_BUNDLE_ID: "run.lightwork.guston",
+				GUSTON_BUNDLE_IDS: "dev.guston.sketch,studio.guston.mac",
 			},
 		);
 		const custom = (await customResp.json()) as {
 			applinks: { details: Array<{ appIDs: string[] }> };
 		};
-		expect(custom.applinks.details[2]!.appIDs).toEqual(["ABC123XYZ9.run.lightwork.guston"]);
+		expect(custom.applinks.details[2]!.appIDs).toEqual([
+			"ABC123XYZ9.dev.guston.sketch",
+			"ABC123XYZ9.studio.guston.mac",
+		]);
 	});
 
-	it("renders safe fallback HTML for all valid canonical Universal Link routes", async () => {
-		const validRoutes: Array<[string, string, string]> = [
+	it("renders safe fallback HTML launching app-specific schemes and preserving validated fragments", async () => {
+		const validRoutes: Array<[string, string, string, string]> = [
 			[
 				"/r/dematrixed/ws/ws-1/node/node-2",
 				"Dematrixed",
-				"lightwork://dematrixed/ws/ws-1/node/node-2",
+				"dematrixed://r/ws/ws-1/node/node-2",
+				"none",
 			],
 			[
 				"/r/dematrixed/ws/ws-1/view/view-2",
 				"Dematrixed",
-				"lightwork://dematrixed/ws/ws-1/view/view-2",
+				"dematrixed://r/ws/ws-1/view/view-2",
+				"none",
 			],
 			[
 				"/r/dematrixed/ws/ws-1/review/rev-2",
 				"Dematrixed",
-				"lightwork://dematrixed/ws/ws-1/review/rev-2",
+				"dematrixed://r/ws/ws-1/review/rev-2",
+				"none",
 			],
-			["/r/morral/bag/bag-1/pocket/p-2", "Morral", "lightwork://morral/bag/bag-1/pocket/p-2"],
-			["/r/morral/bag/bag-1/thing/t-2", "Morral", "lightwork://morral/bag/bag-1/thing/t-2"],
-			["/r/morral/bag/bag-1/review/r-2", "Morral", "lightwork://morral/bag/bag-1/review/r-2"],
+			["/r/morral/bag/bag-1/pocket/p-2", "Morral", "morral://r/bag/bag-1/pocket/p-2", "none"],
+			["/r/morral/bag/bag-1/thing/t-2", "Morral", "morral://r/bag/bag-1/thing/t-2", "timestamp"],
+			["/r/morral/bag/bag-1/review/r-2", "Morral", "morral://r/bag/bag-1/review/r-2", "moment"],
 			[
 				"/r/guston/studio/st-1/painting/pt-2",
 				"Guston Studio",
-				"lightwork://guston/studio/st-1/painting/pt-2",
+				"guston://r/studio/st-1/painting/pt-2",
+				"none",
 			],
 			[
 				"/r/guston/studio/st-1/sketchbook/bk-2/page/pg-3",
 				"Guston Studio",
-				"lightwork://guston/studio/st-1/sketchbook/bk-2/page/pg-3",
+				"guston://r/studio/st-1/sketchbook/bk-2/page/pg-3",
+				"none",
 			],
 			[
 				"/r/guston/studio/st-1/graph/gr-2/take/tk-3",
 				"Guston Studio",
-				"lightwork://guston/studio/st-1/graph/gr-2/take/tk-3",
+				"guston://r/studio/st-1/graph/gr-2/take/tk-3",
+				"none",
 			],
 		];
 
-		for (const [path, appName, alias] of validRoutes) {
+		const digest = await crypto.subtle.digest(
+			"SHA-256",
+			new TextEncoder().encode(FRAGMENT_HANDOFF_SCRIPT),
+		);
+		let bin = "";
+		for (const b of new Uint8Array(digest)) bin += String.fromCharCode(b);
+		const expectedCspHash = `sha256-${btoa(bin)}`;
+
+		for (const [path, appName, nativeUrl, fragKind] of validRoutes) {
 			const resp = await SELF.fetch(`https://lightwork.run${path}`);
 			expect(resp.status).toBe(200);
 			expect(resp.headers.get("content-type")).toContain("text/html");
 			expect(resp.headers.get("cache-control")).toBe("no-store");
 			expect(resp.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+			expect(resp.headers.get("content-security-policy")).toContain(
+				`script-src '${expectedCspHash}'`,
+			);
 			const html = await resp.text();
 			expect(html).toContain(appName);
-			expect(html).toContain(`href="${alias}"`);
+			expect(html).toContain(`data-frag-kind="${fragKind}"`);
+			expect(html).toContain(`href="${nativeUrl}"`);
+			expect(html).not.toContain("lightwork://");
+			expect(html).toContain(FRAGMENT_HANDOFF_SCRIPT);
 		}
 	});
 

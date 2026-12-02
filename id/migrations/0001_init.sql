@@ -10,8 +10,6 @@ CREATE TABLE IF NOT EXISTS users (
   updated_at INTEGER NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_users_lower_email ON users (lower(email));
-
 CREATE TABLE IF NOT EXISTS identities (
   provider TEXT NOT NULL,
   subject TEXT NOT NULL,
@@ -27,9 +25,10 @@ CREATE INDEX IF NOT EXISTS idx_identities_user_id ON identities (user_id);
 CREATE TABLE IF NOT EXISTS oauth_clients (
   client_id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
+  client_type TEXT NOT NULL DEFAULT 'public' CHECK (client_type IN ('public', 'confidential')),
   client_secret_hash TEXT,
   redirect_uris_json TEXT NOT NULL,
-  allow_loopback INTEGER NOT NULL DEFAULT 1 CHECK (allow_loopback IN (0, 1)),
+  allow_loopback INTEGER NOT NULL DEFAULT 0 CHECK (allow_loopback IN (0, 1)),
   enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
   created_at INTEGER NOT NULL
 );
@@ -91,15 +90,17 @@ CREATE TABLE IF NOT EXISTS signing_keys (
 
 CREATE INDEX IF NOT EXISTS idx_signing_keys_status ON signing_keys (status, expires_at);
 
--- Seed default first-party Lightwork suite relying parties.
+-- Seed first-party Lightwork native public clients (PKCE S256; RFC 8252 exact loopback path)
+-- and separate backend confidential relying-party clients (exact HTTPS callbacks only).
 INSERT OR IGNORE INTO oauth_clients (
-  client_id, name, client_secret_hash, redirect_uris_json, allow_loopback, enabled, created_at
+  client_id, name, client_type, client_secret_hash, redirect_uris_json, allow_loopback, enabled, created_at
 ) VALUES
   (
     'guston',
     'Guston Studio',
+    'public',
     NULL,
-    '["guston://auth/callback","https://api.guston.studio/v1/auth/lightwork/callback","https://guston.studio/auth/callback"]',
+    '["guston://auth/callback","http://127.0.0.1/callback","http://[::1]/callback"]',
     1,
     1,
     0
@@ -107,8 +108,9 @@ INSERT OR IGNORE INTO oauth_clients (
   (
     'morral',
     'Morral',
+    'public',
     NULL,
-    '["morral://auth/callback","https://api.morral.app/v1/auth/lightwork/callback","https://morral.app/auth/callback"]',
+    '["morral://auth/callback","http://127.0.0.1/callback","http://[::1]/callback"]',
     1,
     1,
     0
@@ -116,9 +118,40 @@ INSERT OR IGNORE INTO oauth_clients (
   (
     'dematrixed',
     'Dematrixed',
+    'public',
     NULL,
-    '["dematrixed://auth/callback","https://api.dematrixed.com/v1/auth/lightwork/callback","https://dematrixed.com/auth/callback"]',
+    '["dematrixed://auth/callback","http://127.0.0.1/callback","http://[::1]/callback"]',
     1,
+    1,
+    0
+  ),
+  (
+    'guston-api',
+    'Guston Studio Backend',
+    'confidential',
+    NULL,
+    '["https://api.guston.studio/v1/auth/lightwork/callback","https://guston.studio/auth/callback"]',
+    0,
+    1,
+    0
+  ),
+  (
+    'morral-api',
+    'Morral Backend',
+    'confidential',
+    NULL,
+    '["https://api.morral.app/v1/auth/lightwork/callback","https://morral.app/auth/callback"]',
+    0,
+    1,
+    0
+  ),
+  (
+    'dematrixed-api',
+    'Dematrixed Backend',
+    'confidential',
+    NULL,
+    '["https://api.dematrixed.com/v1/auth/lightwork/callback","https://dematrixed.com/auth/callback"]',
+    0,
     1,
     0
   );

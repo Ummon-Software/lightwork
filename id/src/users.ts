@@ -45,9 +45,15 @@ export interface UpsertIdentityInput {
 }
 
 /**
- * Resolves an upstream `(provider, subject)` identity to a canonical Lightwork user
- * (36-char lowercase UUIDv4 `sub`). Auto-links across upstream providers ONLY when
- * both the incoming email AND the existing Lightwork user email are verified.
+ * Resolves an upstream `(provider, subject)` identity strictly by exact pair to a
+ * canonical Lightwork user (36-char lowercase UUIDv4 `sub`).
+ *
+ * Security invariants:
+ * - Never auto-merges or auto-links across distinct upstream providers by email.
+ *   Attaching a second provider requires an explicit authenticated link flow.
+ * - Never retains stale `email_verified = true` when a provider stops asserting it.
+ * - Re-reads the winning `(provider, subject)` row after `INSERT OR IGNORE` so
+ *   concurrent first-time sign-ins always converge on the single persisted `sub`.
  */
 export async function findOrCreateLightworkUser(
 	env: IdEnv,
@@ -55,10 +61,8 @@ export async function findOrCreateLightworkUser(
 	now = Date.now(),
 ): Promise<LightworkUser> {
 	const cleanEmail = input.email ? cleanNul(input.email.trim().toLowerCase()) || null : null;
-	const verifiedInt = cleanEmail && input.emailVerified ? 1 : 0;
-	const cleanName =
-		cleanNul(input.name.trim()) ||
-		(cleanEmail ? (cleanEmail.split("@")[0] ?? "Lightwork User") : "Lightwork User");
+	const verifiedInt = cleanEmail && input.emailVerified === true ? 1 : 0;
+	const incomingName = cleanNul(input.name.trim());
 	const cleanPicture = input.picture ? cleanNul(input.picture.trim()) || null : null;
 
 	const existing = await env.DB.prepare(
@@ -71,15 +75,19 @@ export async function findOrCreateLightworkUser(
 		.first<RawUserRow>();
 
 	if (existing) {
-		const nextEmail =
-			verifiedInt === 1
-				? cleanEmail
-				: existing.email_verified === 1
-					? existing.email
-					: (cleanEmail ?? existing.email);
-		const nextVerified = existing.email_verified === 1 || verifiedInt === 1 ? 1 : 0;
-		const nextName = existing.name || cleanName;
-		const nextPicture = existing.picture ?? cleanPicture;
+		// Always reflect the upstream provider's current email verification truth.
+		const nextEmail = cleanEmail;
+		const nextVerified = verifiedInt;
+		const nextName = incomingName || existing.name || "Lightwork User";
+		const nextPicture = cleanPicture ?? existing.picture;
+
+		await env.DB.prepare(
+			`UPDATE identities
+			 SET email = ?, email_verified = ?
+			 WHERE provider = ? AND subject = ?`,
+		)
+			.bind(nextEmail, nextVerified, input.provider, input.subject)
+			.run();
 
 		if (
 			nextEmail !== existing.email ||
@@ -95,6 +103,7 @@ export async function findOrCreateLightworkUser(
 				.bind(nextEmail, nextVerified, nextName, nextPicture, now, existing.id)
 				.run();
 		}
+
 		return {
 			id: existing.id,
 			email: nextEmail,
@@ -104,66 +113,44 @@ export async function findOrCreateLightworkUser(
 		};
 	}
 
-	// Strictly verified-email-only cross-provider linking.
-	if (cleanEmail && verifiedInt === 1) {
-		const byVerifiedEmail = await env.DB.prepare(
-			`SELECT id, email, email_verified, name, picture
-			 FROM users
-			 WHERE lower(email) = ? AND email_verified = 1
-			 LIMIT 1`,
-		)
-			.bind(cleanEmail)
-			.first<RawUserRow>();
+	const fallbackName =
+		incomingName ||
+		(cleanEmail ? (cleanEmail.split("@")[0] ?? "Lightwork User") : "Lightwork User");
+	const candidateUserId = crypto.randomUUID().toLowerCase();
 
-		if (byVerifiedEmail) {
-			await env.DB.prepare(
-				`INSERT OR IGNORE INTO identities
-				   (provider, subject, user_id, email, email_verified, created_at)
-				 VALUES (?, ?, ?, ?, 1, ?)`,
-			)
-				.bind(input.provider, input.subject, byVerifiedEmail.id, cleanEmail, now)
-				.run();
-			return fromRow(byVerifiedEmail);
-		}
-	}
-
-	const userId = crypto.randomUUID().toLowerCase();
 	await env.DB.prepare(
 		`INSERT INTO users (id, email, email_verified, name, picture, created_at, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
 	)
-		.bind(userId, cleanEmail, verifiedInt, cleanName, cleanPicture, now, now)
+		.bind(candidateUserId, cleanEmail, verifiedInt, fallbackName, cleanPicture, now, now)
 		.run();
 
-	const identRes = await env.DB.prepare(
+	await env.DB.prepare(
 		`INSERT OR IGNORE INTO identities
 		   (provider, subject, user_id, email, email_verified, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?)`,
 	)
-		.bind(input.provider, input.subject, userId, cleanEmail, verifiedInt, now)
+		.bind(input.provider, input.subject, candidateUserId, cleanEmail, verifiedInt, now)
 		.run();
 
-	if ((identRes.meta.changes ?? 0) === 0) {
-		await env.DB.prepare("DELETE FROM users WHERE id = ?").bind(userId).run();
-		const raced = await env.DB.prepare(
-			`SELECT u.id, u.email, u.email_verified, u.name, u.picture
-			 FROM users u
-			 JOIN identities i ON i.user_id = u.id
-			 WHERE i.provider = ? AND i.subject = ?`,
-		)
-			.bind(input.provider, input.subject)
-			.first<RawUserRow>();
-		if (!raced) {
-			throw new Error("identity lookup failed after concurrent sign-in");
-		}
-		return fromRow(raced);
+	// Always re-read the winning `(provider, subject)` binding from D1.
+	const winning = await env.DB.prepare(
+		`SELECT u.id, u.email, u.email_verified, u.name, u.picture
+		 FROM users u
+		 JOIN identities i ON i.user_id = u.id
+		 WHERE i.provider = ? AND i.subject = ?`,
+	)
+		.bind(input.provider, input.subject)
+		.first<RawUserRow>();
+
+	if (!winning) {
+		await env.DB.prepare("DELETE FROM users WHERE id = ?").bind(candidateUserId).run();
+		throw new Error("identity lookup failed after sign-in");
 	}
 
-	return {
-		id: userId,
-		email: cleanEmail,
-		emailVerified: verifiedInt === 1,
-		name: cleanName,
-		picture: cleanPicture,
-	};
+	if (winning.id !== candidateUserId) {
+		await env.DB.prepare("DELETE FROM users WHERE id = ?").bind(candidateUserId).run();
+	}
+
+	return fromRow(winning);
 }

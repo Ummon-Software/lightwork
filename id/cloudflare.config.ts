@@ -9,7 +9,6 @@ export default defineConfig({
 		env: {
 			DB: bindings.d1({ name: "lightwork-id" }),
 			ISSUER_ORIGIN: bindings.text("https://id.lightwork.run"),
-			DEV_AUTH_ENABLED: bindings.text("false"),
 		},
 	},
 });

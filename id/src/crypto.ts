@@ -48,10 +48,18 @@ export async function pkceS256Challenge(verifier: string): Promise<string> {
 	return base64UrlEncode(new Uint8Array(digest));
 }
 
+type SubtleWithTimingSafe = SubtleCrypto & {
+	timingSafeEqual?: (a: ArrayBufferView, b: ArrayBufferView) => boolean;
+};
+
 export function constantTimeEqual(a: string, b: string): boolean {
 	const ba = encoder.encode(a);
 	const bb = encoder.encode(b);
 	if (ba.length !== bb.length) return false;
+	const subtle = crypto.subtle as SubtleWithTimingSafe;
+	if (typeof subtle.timingSafeEqual === "function") {
+		return subtle.timingSafeEqual(ba, bb);
+	}
 	let diff = 0;
 	for (let i = 0; i < ba.length; i++) {
 		diff |= ba[i]! ^ bb[i]!;
@@ -104,6 +112,7 @@ interface JwtClaims {
 	nonce?: string;
 	iss?: string;
 	aud?: string | string[];
+	azp?: string;
 	exp?: number;
 }
 
@@ -136,25 +145,10 @@ function verifyAlgorithmParams(alg: string): {
 				importAlg: { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
 				verifyAlg: "RSASSA-PKCS1-v1_5",
 			};
-		case "RS384":
-			return {
-				importAlg: { name: "RSASSA-PKCS1-v1_5", hash: "SHA-384" },
-				verifyAlg: "RSASSA-PKCS1-v1_5",
-			};
-		case "RS512":
-			return {
-				importAlg: { name: "RSASSA-PKCS1-v1_5", hash: "SHA-512" },
-				verifyAlg: "RSASSA-PKCS1-v1_5",
-			};
 		case "ES256":
 			return {
 				importAlg: { name: "ECDSA", namedCurve: "P-256" },
 				verifyAlg: { name: "ECDSA", hash: "SHA-256" },
-			};
-		case "ES384":
-			return {
-				importAlg: { name: "ECDSA", namedCurve: "P-384" },
-				verifyAlg: { name: "ECDSA", hash: "SHA-384" },
 			};
 		default:
 			throw new Error(`unsupported_alg_${alg}`);
@@ -166,6 +160,7 @@ export async function verifyOidcJwks(
 	allowedIssuers: string[],
 	jwksUrl: string,
 	expectedAudience: string,
+	allowedAlgs: string[] = ["RS256", "ES256"],
 ): Promise<VerifiedUpstreamOidc> {
 	const parts = idToken.split(".");
 	if (parts.length !== 3) {
@@ -175,6 +170,9 @@ export async function verifyOidcJwks(
 	const header = JSON.parse(decoder.decode(base64UrlDecode(headerB64))) as JwtHeader;
 	const claims = JSON.parse(decoder.decode(base64UrlDecode(payloadB64))) as JwtClaims;
 
+	if (!header.alg || !allowedAlgs.includes(header.alg)) {
+		throw new Error("disallowed_alg");
+	}
 	if (!header.kid) {
 		throw new Error("missing_kid");
 	}
@@ -186,6 +184,9 @@ export async function verifyOidcJwks(
 	}
 	if (!jwk) {
 		throw new Error("unknown_kid");
+	}
+	if (jwk.alg && jwk.alg !== header.alg) {
+		throw new Error("jwk_alg_mismatch");
 	}
 
 	const { importAlg, verifyAlg } = verifyAlgorithmParams(header.alg);
@@ -206,6 +207,13 @@ export async function verifyOidcJwks(
 	const audList = Array.isArray(claims.aud) ? claims.aud : claims.aud ? [claims.aud] : [];
 	if (!audList.includes(expectedAudience)) {
 		throw new Error("invalid_audience");
+	}
+	// OIDC Core §3.1.3.7: if multiple audiences, azp must equal expectedAudience.
+	if (audList.length > 1 && claims.azp !== expectedAudience) {
+		throw new Error("invalid_azp");
+	}
+	if (claims.azp && claims.azp !== expectedAudience) {
+		throw new Error("invalid_azp");
 	}
 	const nowSec = Math.floor(Date.now() / 1000);
 	if (typeof claims.exp !== "number" || claims.exp <= nowSec - 60) {

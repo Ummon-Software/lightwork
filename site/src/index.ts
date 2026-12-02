@@ -3,22 +3,34 @@ import { parseUniversalLinkPath } from "./uri.ts";
 
 export interface SiteEnv {
 	APPLE_TEAM_ID?: string;
-	DEMATRIXED_BUNDLE_ID?: string;
-	MORRAL_BUNDLE_ID?: string;
-	GUSTON_BUNDLE_ID?: string;
+	DEMATRIXED_BUNDLE_IDS?: string;
+	MORRAL_BUNDLE_IDS?: string;
+	GUSTON_BUNDLE_IDS?: string;
+}
+
+function parseAppIds(teamId: string, rawBundles: string | undefined, defaults: string[]): string[] {
+	const bundles = (rawBundles ?? "")
+		.split(",")
+		.map((s) => s.trim())
+		.filter((s) => s.length > 0);
+	const list = bundles.length > 0 ? bundles : defaults;
+	return list.map((b) => `${teamId}.${b}`);
 }
 
 function buildAppleAppSiteAssociation(env: SiteEnv) {
-	const teamId = (env.APPLE_TEAM_ID?.trim() || "TEAMID0000").replace(/\.$/, "");
-	const dematrixedBundle = env.DEMATRIXED_BUNDLE_ID?.trim() || "com.dematrixed.app";
-	const morralBundle = env.MORRAL_BUNDLE_ID?.trim() || "app.morral.ios";
-	const gustonBundle = env.GUSTON_BUNDLE_ID?.trim() || "studio.guston.app";
+	const teamId = (env.APPLE_TEAM_ID?.trim() || "H4UDB4TV86").replace(/\.$/, "");
+	const dematrixedAppIds = parseAppIds(teamId, env.DEMATRIXED_BUNDLE_IDS, [
+		"com.ummon.dematrixed",
+		"com.dematrixed.app",
+	]);
+	const morralAppIds = parseAppIds(teamId, env.MORRAL_BUNDLE_IDS, ["app.morral.ios"]);
+	const gustonAppIds = parseAppIds(teamId, env.GUSTON_BUNDLE_IDS, ["dev.guston.sketch"]);
 
 	return {
 		applinks: {
 			details: [
 				{
-					appIDs: [`${teamId}.${dematrixedBundle}`],
+					appIDs: dematrixedAppIds,
 					components: [
 						{
 							"/": "/r/dematrixed/*",
@@ -27,7 +39,7 @@ function buildAppleAppSiteAssociation(env: SiteEnv) {
 					],
 				},
 				{
-					appIDs: [`${teamId}.${morralBundle}`],
+					appIDs: morralAppIds,
 					components: [
 						{
 							"/": "/r/morral/*",
@@ -36,7 +48,7 @@ function buildAppleAppSiteAssociation(env: SiteEnv) {
 					],
 				},
 				{
-					appIDs: [`${teamId}.${gustonBundle}`],
+					appIDs: gustonAppIds,
 					components: [
 						{
 							"/": "/r/guston/*",

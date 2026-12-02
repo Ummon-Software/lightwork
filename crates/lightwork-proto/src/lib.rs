@@ -141,11 +141,13 @@ pub struct ResolveUriRequest {
     pub uri: LightworkUri,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Local socket RPC response with invariant enforced at construction and deserialization:
+/// `card` is `Some` if and only if `state == CardState::Loaded`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ResolveUriResponse {
-    pub state: CardState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub card: Option<EmbedCard>,
+    state: CardState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    card: Option<EmbedCard>,
 }
 
 impl ResolveUriResponse {
@@ -177,18 +179,71 @@ impl ResolveUriResponse {
         }
     }
 
-    pub fn validate(&self) -> Result<(), ProtoError> {
-        match (self.state, &self.card) {
-            (CardState::Loaded, Some(_)) => Ok(()),
-            (CardState::Deleted | CardState::NoAccess | CardState::Offline, None) => Ok(()),
+    pub fn from_parts(state: CardState, card: Option<EmbedCard>) -> Result<Self, ProtoError> {
+        match (state, card) {
+            (CardState::Loaded, Some(c)) => Ok(Self::loaded(c)),
+            (CardState::Deleted, None) => Ok(Self::deleted()),
+            (CardState::NoAccess, None) => Ok(Self::no_access()),
+            (CardState::Offline, None) => Ok(Self::offline()),
             _ => Err(ProtoError::CardStateMismatch),
         }
+    }
+
+    pub const fn state(&self) -> CardState {
+        self.state
+    }
+
+    pub const fn card(&self) -> Option<&EmbedCard> {
+        self.card.as_ref()
+    }
+
+    pub fn into_card(self) -> Option<EmbedCard> {
+        self.card
+    }
+}
+
+impl<'de> Deserialize<'de> for ResolveUriResponse {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawResponse {
+            state: CardState,
+            #[serde(default)]
+            card: Option<EmbedCard>,
+        }
+        let raw = RawResponse::deserialize(deserializer)?;
+        Self::from_parts(raw.state, raw.card).map_err(serde::de::Error::custom)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_card(uri: LightworkUri) -> EmbedCard {
+        EmbedCard {
+            uri,
+            app: AppKind::Morral,
+            kind: "review".into(),
+            title: "Lighting pass critique".into(),
+            subtitle: Some("Moment 3".into()),
+            thumbnail_url: None,
+            thumbnail_sha256: Some("a".repeat(64)),
+            aspect_ratio: Some(16.0 / 9.0),
+            updated_at_ms: Some(1_764_614_400_000),
+            badges: vec!["open".into()],
+            review: Some(ReviewMomentSummary {
+                moment_number: 3,
+                resolution: ReviewResolution::Open,
+                summary: Some("Warm up rim light on left".into()),
+                reply: None,
+                anchor: Some(MediaPoint::new(0.35, 0.42).unwrap()),
+                timestamp_ms: Some(14_200),
+                author_name: Some("Mina".into()),
+                updated_at_ms: Some(1_764_614_400_000),
+            }),
+        }
+    }
 
     #[test]
     fn serializes_card_states_and_review_resolutions() {
@@ -259,34 +314,19 @@ mod tests {
             "https://lightwork.run/r/guston/studio/s1/painting/p1"
         );
 
-        let card = EmbedCard {
-            uri: uri.clone(),
-            app: AppKind::Morral,
-            kind: "review".into(),
-            title: "Lighting pass critique".into(),
-            subtitle: Some("Moment 3".into()),
-            thumbnail_url: None,
-            thumbnail_sha256: Some("a".repeat(64)),
-            aspect_ratio: Some(16.0 / 9.0),
-            updated_at_ms: Some(1_764_614_400_000),
-            badges: vec!["open".into()],
-            review: Some(ReviewMomentSummary {
-                moment_number: 3,
-                resolution: ReviewResolution::Open,
-                summary: Some("Warm up rim light on left".into()),
-                reply: None,
-                anchor: Some(MediaPoint::new(0.35, 0.42).unwrap()),
-                timestamp_ms: Some(14_200),
-                author_name: Some("Mina".into()),
-                updated_at_ms: Some(1_764_614_400_000),
-            }),
-        };
-
-        let resp = ResolveUriResponse::loaded(card);
-        assert!(resp.validate().is_ok());
+        let resp = ResolveUriResponse::loaded(sample_card(uri.clone()));
+        assert_eq!(resp.state(), CardState::Loaded);
+        assert!(resp.card().is_some());
         let resp_json = serde_json::to_string(&resp).unwrap();
         let parsed_resp: ResolveUriResponse = serde_json::from_str(&resp_json).unwrap();
         assert_eq!(parsed_resp, resp);
+
+        let no_access: ResolveUriResponse =
+            serde_json::from_str(r#"{"state":"no_access"}"#).unwrap();
+        assert_eq!(no_access, ResolveUriResponse::no_access());
+        let deleted_null: ResolveUriResponse =
+            serde_json::from_str(r#"{"state":"deleted","card":null}"#).unwrap();
+        assert_eq!(deleted_null, ResolveUriResponse::deleted());
 
         let link = ReviewLinkRef {
             uri,
@@ -297,12 +337,28 @@ mod tests {
         let link_json = serde_json::to_string(&link).unwrap();
         let parsed_link: ReviewLinkRef = serde_json::from_str(&link_json).unwrap();
         assert_eq!(parsed_link, link);
+    }
 
-        let bad = ResolveUriResponse {
-            state: CardState::Loaded,
-            card: None,
-        };
-        assert_eq!(bad.validate(), Err(ProtoError::CardStateMismatch));
-        assert!(ResolveUriResponse::no_access().validate().is_ok());
+    #[test]
+    fn rejects_invalid_resolve_uri_response_states_on_deserialize() {
+        let uri = LightworkUri::morral_review("bag-1", "rev-2", Some(3)).unwrap();
+        let card_json = serde_json::to_string(&sample_card(uri)).unwrap();
+
+        assert!(serde_json::from_str::<ResolveUriResponse>(r#"{"state":"loaded"}"#).is_err());
+        assert!(
+            serde_json::from_str::<ResolveUriResponse>(r#"{"state":"loaded","card":null}"#)
+                .is_err()
+        );
+        for non_loaded in ["deleted", "no_access", "offline"] {
+            let payload = format!(r#"{{"state":"{non_loaded}","card":{card_json}}}"#);
+            assert!(
+                serde_json::from_str::<ResolveUriResponse>(&payload).is_err(),
+                "expected deserialization error for {non_loaded} with card"
+            );
+        }
+        assert_eq!(
+            ResolveUriResponse::from_parts(CardState::Loaded, None),
+            Err(ProtoError::CardStateMismatch)
+        );
     }
 }
