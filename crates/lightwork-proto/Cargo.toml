@@ -1,0 +1,15 @@
+[package]
+name = "lightwork-proto"
+description = "Shared serde DTOs for Lightwork embed cards, review vocabulary, and local socket RPC"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+lightwork-uri = { workspace = true, features = ["serde"] }
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

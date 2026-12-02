@@ -1,0 +1,189 @@
+import { base64UrlDecode, base64UrlEncode, randomToken } from "./crypto.ts";
+import type { IdEnv } from "./env.ts";
+
+const DEFAULT_ROTATE_MS = 30 * 24 * 60 * 60 * 1000;
+const DEFAULT_VERIFY_GRACE_MS = 30 * 24 * 60 * 60 * 1000;
+const ENC_PREFIX = "enc:v1:";
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+export interface PublicJwk {
+	kty: "EC";
+	crv: "P-256";
+	x: string;
+	y: string;
+	use: "sig";
+	alg: "ES256";
+	kid: string;
+}
+
+export interface ActiveSigningKey {
+	kid: string;
+	privateKey: CryptoKey;
+	publicJwk: PublicJwk;
+}
+
+interface SigningKeyRow {
+	kid: string;
+	public_jwk_json: string;
+	private_jwk_json: string;
+	status: string;
+	rotate_after: number;
+	expires_at: number;
+}
+
+function parsePositiveMs(raw: string | undefined, fallback: number): number {
+	if (!raw) return fallback;
+	const n = Number(raw);
+	return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+async function importWrapKey(env: IdEnv): Promise<CryptoKey | null> {
+	const raw = env.KEY_ENCRYPTION_KEY?.trim();
+	if (!raw) return null;
+	const bytes = base64UrlDecode(raw);
+	if (bytes.length !== 32) {
+		throw new Error("KEY_ENCRYPTION_KEY must be 32 bytes base64url-encoded");
+	}
+	return crypto.subtle.importKey("raw", bytes, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+
+async function sealPrivateJwk(env: IdEnv, jwkJson: string): Promise<string> {
+	const wrapKey = await importWrapKey(env);
+	if (!wrapKey) return jwkJson;
+	const iv = new Uint8Array(12);
+	crypto.getRandomValues(iv);
+	const cipher = await crypto.subtle.encrypt(
+		{ name: "AES-GCM", iv },
+		wrapKey,
+		encoder.encode(jwkJson),
+	);
+	return `${ENC_PREFIX}${base64UrlEncode(iv)}.${base64UrlEncode(new Uint8Array(cipher))}`;
+}
+
+async function unsealPrivateJwk(env: IdEnv, stored: string): Promise<JsonWebKey> {
+	if (!stored.startsWith(ENC_PREFIX)) {
+		return JSON.parse(stored) as JsonWebKey;
+	}
+	const wrapKey = await importWrapKey(env);
+	if (!wrapKey) {
+		throw new Error("KEY_ENCRYPTION_KEY is required to decrypt stored signing key");
+	}
+	const rest = stored.slice(ENC_PREFIX.length);
+	const dot = rest.indexOf(".");
+	if (dot <= 0) {
+		throw new Error("malformed encrypted signing key");
+	}
+	const iv = base64UrlDecode(rest.slice(0, dot));
+	const cipher = base64UrlDecode(rest.slice(dot + 1));
+	const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, wrapKey, cipher);
+	return JSON.parse(decoder.decode(plain)) as JsonWebKey;
+}
+
+async function generateAndStoreSigningKey(env: IdEnv, now: number): Promise<ActiveSigningKey> {
+	const pair = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
+		"sign",
+		"verify",
+	])) as CryptoKeyPair;
+
+	const rawPub = (await crypto.subtle.exportKey("jwk", pair.publicKey)) as JsonWebKey;
+	const rawPriv = (await crypto.subtle.exportKey("jwk", pair.privateKey)) as JsonWebKey;
+	const kid = randomToken("lwk_", 12);
+
+	const publicJwk: PublicJwk = {
+		kty: "EC",
+		crv: "P-256",
+		x: rawPub.x!,
+		y: rawPub.y!,
+		use: "sig",
+		alg: "ES256",
+		kid,
+	};
+
+	const rotateMs = parsePositiveMs(env.SIGNING_KEY_ROTATE_MS, DEFAULT_ROTATE_MS);
+	const graceMs = parsePositiveMs(env.SIGNING_KEY_VERIFY_GRACE_MS, DEFAULT_VERIFY_GRACE_MS);
+	const sealedPrivate = await sealPrivateJwk(env, JSON.stringify(rawPriv));
+
+	await env.DB.prepare(
+		`INSERT INTO signing_keys
+		   (kid, alg, public_jwk_json, private_jwk_json, status, created_at, rotate_after, expires_at)
+		 VALUES (?, 'ES256', ?, ?, 'active', ?, ?, ?)`,
+	)
+		.bind(
+			kid,
+			JSON.stringify(publicJwk),
+			sealedPrivate,
+			now,
+			now + rotateMs,
+			now + rotateMs + graceMs,
+		)
+		.run();
+
+	return { kid, privateKey: pair.privateKey, publicJwk };
+}
+
+export async function getActiveSigningKey(env: IdEnv, now = Date.now()): Promise<ActiveSigningKey> {
+	const current = await env.DB.prepare(
+		`SELECT kid, public_jwk_json, private_jwk_json, status, rotate_after, expires_at
+		 FROM signing_keys
+		 WHERE status = 'active'
+		 ORDER BY created_at DESC
+		 LIMIT 1`,
+	).first<SigningKeyRow>();
+
+	if (current && current.rotate_after > now) {
+		const privJwk = await unsealPrivateJwk(env, current.private_jwk_json);
+		const privateKey = await crypto.subtle.importKey(
+			"jwk",
+			privJwk,
+			{ name: "ECDSA", namedCurve: "P-256" },
+			false,
+			["sign"],
+		);
+		const publicJwk = JSON.parse(current.public_jwk_json) as PublicJwk;
+		return { kid: current.kid, privateKey, publicJwk };
+	}
+
+	if (current) {
+		await env.DB.prepare(
+			"UPDATE signing_keys SET status = 'verify_only' WHERE status = 'active' AND rotate_after <= ?",
+		)
+			.bind(now)
+			.run();
+	}
+	await env.DB.prepare(
+		"UPDATE signing_keys SET status = 'retired' WHERE status = 'verify_only' AND expires_at <= ?",
+	)
+		.bind(now)
+		.run();
+
+	return generateAndStoreSigningKey(env, now);
+}
+
+export async function getPublicJwks(env: IdEnv, now = Date.now()): Promise<PublicJwk[]> {
+	// Ensure at least one active signing key exists and stale keys are rotated.
+	await getActiveSigningKey(env, now);
+
+	const rows = await env.DB.prepare(
+		`SELECT public_jwk_json
+		 FROM signing_keys
+		 WHERE status IN ('active', 'verify_only') AND expires_at > ?
+		 ORDER BY created_at DESC`,
+	)
+		.bind(now)
+		.all<{ public_jwk_json: string }>();
+
+	return (rows.results ?? []).map((r) => {
+		const jwk = JSON.parse(r.public_jwk_json) as PublicJwk;
+		return {
+			kty: "EC",
+			crv: "P-256",
+			x: jwk.x,
+			y: jwk.y,
+			use: "sig",
+			alg: "ES256",
+			kid: jwk.kid,
+		};
+	});
+}

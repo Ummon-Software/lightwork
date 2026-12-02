@@ -1,0 +1,18 @@
+[package]
+name = "lightwork-uri"
+description = "Canonical Universal Link parser, validator, and formatter for Lightwork (lightwork.run)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

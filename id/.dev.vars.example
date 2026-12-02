@@ -1,0 +1,17 @@
+# Copy to .dev.vars for local development (never commit .dev.vars).
+ISSUER_ORIGIN=http://127.0.0.1:8787
+DEV_AUTH_ENABLED=true
+
+# Optional at-rest AES-256-GCM key (32 random bytes, base64url) for signing_keys.private_jwk_json
+# KEY_ENCRYPTION_KEY=
+
+# Upstream providers (optional for local dev when DEV_AUTH_ENABLED=true)
+# GITHUB_CLIENT_ID=
+# GITHUB_CLIENT_SECRET=
+# GOOGLE_CLIENT_ID=
+# GOOGLE_CLIENT_SECRET=
+# APPLE_CLIENT_ID=
+# APPLE_CLIENT_SECRET=
+# APPLE_TEAM_ID=
+# APPLE_KEY_ID=
+# APPLE_PRIVATE_KEY_PEM=
