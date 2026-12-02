@@ -149,18 +149,29 @@ describe("id.lightwork.run OIDC Provider", () => {
 		);
 		expect(tokNoKey.status).toBe(500);
 
-		// Plaintext key rows in D1 must be rejected even when KEY_ENCRYPTION_KEY is set.
+		// Plaintext key rows in D1 (including a row already due for rotation) must fail
+		// closed immediately without being moved to verify_only or served in JWKS.
 		const testEnv = testEnvWithKey();
 		const now = Date.now();
 		await testEnv.DB.prepare(
 			`INSERT INTO signing_keys
 			   (kid, alg, public_jwk_json, private_jwk_json, status, created_at, rotate_after, expires_at)
-			 VALUES ('bad-plain', 'ES256', '{}', '{"kty":"EC","d":"plaintext"}', 'active', ?, ?, ?)`,
+			 VALUES ('bad-plain', 'ES256', '{"kty":"EC","crv":"P-256","x":"a","y":"b","kid":"bad-plain"}', '{"kty":"EC","d":"plaintext"}', 'active', ?, 1, ?)`,
 		)
-			.bind(now, now + 60_000, now + 120_000)
+			.bind(now, now + 120_000)
 			.run();
 
 		await expect(getActiveSigningKey(testEnv, now)).rejects.toThrow(/plaintext/i);
+		const plainRowAfter = await testEnv.DB.prepare(
+			"SELECT status FROM signing_keys WHERE kid = 'bad-plain'",
+		).first<{ status: string }>();
+		expect(plainRowAfter?.status).toBe("active");
+
+		const jwksWithPlain = await productionWorker.fetch(
+			new Request("https://id.lightwork.run/.well-known/jwks.json"),
+			testEnv,
+		);
+		expect(jwksWithPlain.status).toBe(500);
 
 		await testEnv.DB.prepare("DELETE FROM signing_keys WHERE kid = 'bad-plain'").run();
 	});

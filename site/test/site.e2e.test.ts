@@ -2,6 +2,7 @@ import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vite-plus/test";
 import { FRAGMENT_HANDOFF_SCRIPT } from "../src/html.ts";
 import worker from "../src/index.ts";
+import { isValidUniversalLinkFragment } from "../src/uri.ts";
 
 describe("lightwork.run Universal Links Worker", () => {
 	it("serves apple-app-site-association with real signed bundle IDs and configurable Team ID", async () => {
@@ -46,47 +47,17 @@ describe("lightwork.run Universal Links Worker", () => {
 		]);
 	});
 
-	it("renders safe fallback HTML launching app-specific schemes and preserving validated fragments", async () => {
-		const validRoutes: Array<[string, string, string, string]> = [
-			[
-				"/r/dematrixed/ws/ws-1/node/node-2",
-				"Dematrixed",
-				"dematrixed://r/ws/ws-1/node/node-2",
-				"none",
-			],
-			[
-				"/r/dematrixed/ws/ws-1/view/view-2",
-				"Dematrixed",
-				"dematrixed://r/ws/ws-1/view/view-2",
-				"none",
-			],
-			[
-				"/r/dematrixed/ws/ws-1/review/rev-2",
-				"Dematrixed",
-				"dematrixed://r/ws/ws-1/review/rev-2",
-				"none",
-			],
-			["/r/morral/bag/bag-1/pocket/p-2", "Morral", "morral://r/bag/bag-1/pocket/p-2", "none"],
-			["/r/morral/bag/bag-1/thing/t-2", "Morral", "morral://r/bag/bag-1/thing/t-2", "timestamp"],
-			["/r/morral/bag/bag-1/review/r-2", "Morral", "morral://r/bag/bag-1/review/r-2", "moment"],
-			[
-				"/r/guston/studio/st-1/painting/pt-2",
-				"Guston Studio",
-				"guston://r/studio/st-1/painting/pt-2",
-				"none",
-			],
-			[
-				"/r/guston/studio/st-1/sketchbook/bk-2/page/pg-3",
-				"Guston Studio",
-				"guston://r/studio/st-1/sketchbook/bk-2/page/pg-3",
-				"none",
-			],
-			[
-				"/r/guston/studio/st-1/graph/gr-2/take/tk-3",
-				"Guston Studio",
-				"guston://r/studio/st-1/graph/gr-2/take/tk-3",
-				"none",
-			],
+	it("renders canonical fallback HTML with Copy link and zero unroutable custom scheme URLs", async () => {
+		const validRoutes: Array<[string, string, string]> = [
+			["/r/dematrixed/ws/ws-1/node/node-2", "Dematrixed", "none"],
+			["/r/dematrixed/ws/ws-1/view/view-2", "Dematrixed", "none"],
+			["/r/dematrixed/ws/ws-1/review/rev-2", "Dematrixed", "none"],
+			["/r/morral/bag/bag-1/pocket/p-2", "Morral", "none"],
+			["/r/morral/bag/bag-1/thing/t-2", "Morral", "timestamp"],
+			["/r/morral/bag/bag-1/review/r-2", "Morral", "moment"],
+			["/r/guston/studio/st-1/painting/pt-2", "Guston Studio", "none"],
+			["/r/guston/studio/st-1/sketchbook/bk-2/page/pg-3", "Guston Studio", "none"],
+			["/r/guston/studio/st-1/graph/gr-2/take/tk-3", "Guston Studio", "none"],
 		];
 
 		const digest = await crypto.subtle.digest(
@@ -97,7 +68,7 @@ describe("lightwork.run Universal Links Worker", () => {
 		for (const b of new Uint8Array(digest)) bin += String.fromCharCode(b);
 		const expectedCspHash = `sha256-${btoa(bin)}`;
 
-		for (const [path, appName, nativeUrl, fragKind] of validRoutes) {
+		for (const [path, appName, fragKind] of validRoutes) {
 			const resp = await SELF.fetch(`https://lightwork.run${path}`);
 			expect(resp.status).toBe(200);
 			expect(resp.headers.get("content-type")).toContain("text/html");
@@ -109,10 +80,32 @@ describe("lightwork.run Universal Links Worker", () => {
 			const html = await resp.text();
 			expect(html).toContain(appName);
 			expect(html).toContain(`data-frag-kind="${fragKind}"`);
-			expect(html).toContain(`href="${nativeUrl}"`);
+			expect(html).toContain(`>https://lightwork.run${path}</code>`);
+			expect(html).toContain('id="copy-link"');
 			expect(html).not.toContain("lightwork://");
+			expect(html).not.toContain("dematrixed://");
+			expect(html).not.toContain("morral://");
+			expect(html).not.toContain("guston://");
 			expect(html).toContain(FRAGMENT_HANDOFF_SCRIPT);
 		}
+	});
+
+	it("validates #t= and #m= fragments with exact crates/lightwork-uri parity", () => {
+		expect(isValidUniversalLinkFragment("timestamp", "#t=00:14.2")).toBe(true);
+		expect(isValidUniversalLinkFragment("timestamp", "#t=1000000")).toBe(true);
+		expect(isValidUniversalLinkFragment("timestamp", "#t=999:59:59.999")).toBe(true);
+		expect(isValidUniversalLinkFragment("timestamp", "#t=00:60")).toBe(false);
+		expect(isValidUniversalLinkFragment("timestamp", "#t=3600000")).toBe(false);
+		expect(isValidUniversalLinkFragment("timestamp", "#t=14.")).toBe(false);
+		expect(isValidUniversalLinkFragment("timestamp", "#m=3")).toBe(false);
+
+		expect(isValidUniversalLinkFragment("moment", "#m=0")).toBe(true);
+		expect(isValidUniversalLinkFragment("moment", "#m=3")).toBe(true);
+		expect(isValidUniversalLinkFragment("moment", "#m=4294967295")).toBe(true);
+		expect(isValidUniversalLinkFragment("moment", "#m=03")).toBe(false);
+		expect(isValidUniversalLinkFragment("moment", "#m=4294967296")).toBe(false);
+		expect(isValidUniversalLinkFragment("none", "#t=00:14.2")).toBe(false);
+		expect(isValidUniversalLinkFragment("none", "#m=3")).toBe(false);
 	});
 
 	it("rejects unknown apps, malformed IDs, traversal, and query smuggling", async () => {

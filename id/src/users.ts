@@ -75,42 +75,32 @@ export async function findOrCreateLightworkUser(
 		.first<RawUserRow>();
 
 	if (existing) {
-		// Always reflect the upstream provider's current email verification truth.
-		const nextEmail = cleanEmail;
-		const nextVerified = verifiedInt;
-		const nextName = incomingName || existing.name || "Lightwork User";
-		const nextPicture = cleanPicture ?? existing.picture;
-
-		await env.DB.prepare(
-			`UPDATE identities
-			 SET email = ?, email_verified = ?
-			 WHERE provider = ? AND subject = ?`,
-		)
-			.bind(nextEmail, nextVerified, input.provider, input.subject)
-			.run();
-
-		if (
-			nextEmail !== existing.email ||
-			nextVerified !== existing.email_verified ||
-			nextName !== existing.name ||
-			nextPicture !== existing.picture
-		) {
-			await env.DB.prepare(
+		// Atomically update both identities and users with the upstream provider's
+		// current email verification truth so concurrent callbacks cannot leave stale state.
+		const [, , readResult] = await env.DB.batch([
+			env.DB.prepare(
+				`UPDATE identities
+				 SET email = ?, email_verified = ?
+				 WHERE provider = ? AND subject = ?`,
+			).bind(cleanEmail, verifiedInt, input.provider, input.subject),
+			env.DB.prepare(
 				`UPDATE users
-				 SET email = ?, email_verified = ?, name = ?, picture = ?, updated_at = ?
+				 SET email = ?, email_verified = ?,
+				     name = COALESCE(NULLIF(?, ''), NULLIF(name, ''), 'Lightwork User'),
+				     picture = COALESCE(?, picture),
+				     updated_at = ?
 				 WHERE id = ?`,
-			)
-				.bind(nextEmail, nextVerified, nextName, nextPicture, now, existing.id)
-				.run();
-		}
+			).bind(cleanEmail, verifiedInt, incomingName, cleanPicture, now, existing.id),
+			env.DB.prepare(
+				"SELECT id, email, email_verified, name, picture FROM users WHERE id = ?",
+			).bind(existing.id),
+		]);
 
-		return {
-			id: existing.id,
-			email: nextEmail,
-			emailVerified: nextVerified === 1,
-			name: nextName,
-			picture: nextPicture,
-		};
+		const updated = (readResult?.results as RawUserRow[] | undefined)?.[0];
+		if (!updated) {
+			throw new Error("user lookup failed after identity update");
+		}
+		return fromRow(updated);
 	}
 
 	const fallbackName =

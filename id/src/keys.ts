@@ -136,12 +136,26 @@ async function generateAndStoreSigningKey(env: IdEnv, now: number): Promise<Acti
 	return { kid, privateKey: pair.privateKey, publicJwk };
 }
 
+async function assertNoUnwrappedSigningKeys(env: IdEnv): Promise<void> {
+	const unwrapped = await env.DB.prepare(
+		`SELECT kid FROM signing_keys
+		 WHERE status IN ('active', 'verify_only')
+		   AND private_jwk_json NOT LIKE 'enc:v1:%'
+		 LIMIT 1`,
+	).first<{ kid: string }>();
+	if (unwrapped) {
+		throw new KeyConfigError("refusing to load or rotate unwrapped plaintext signing key from D1");
+	}
+}
+
 /**
  * Returns the active ES256 signing key, rotating automatically past `rotate_after`.
- * Strictly requires `KEY_ENCRYPTION_KEY` and refuses any plaintext private JWK row.
+ * Strictly requires `KEY_ENCRYPTION_KEY` and rejects any plaintext private JWK row
+ * BEFORE checking `rotate_after` or performing any status transitions.
  */
 export async function getActiveSigningKey(env: IdEnv, now = Date.now()): Promise<ActiveSigningKey> {
 	await requireWrapKey(env);
+	await assertNoUnwrappedSigningKeys(env);
 
 	const current = await env.DB.prepare(
 		`SELECT kid, public_jwk_json, private_jwk_json, status, rotate_after, expires_at
@@ -182,9 +196,12 @@ export async function getActiveSigningKey(env: IdEnv, now = Date.now()): Promise
 
 /**
  * Strictly read-only public JWKS query: never mutates or generates keys as a
- * side effect of an unauthenticated public GET request.
+ * side effect of an unauthenticated public GET request, and fails closed if any
+ * non-retired signing key row is unwrapped plaintext.
  */
 export async function getPublicJwks(env: IdEnv, now = Date.now()): Promise<PublicJwk[]> {
+	await assertNoUnwrappedSigningKeys(env);
+
 	const rows = await env.DB.prepare(
 		`SELECT public_jwk_json
 		 FROM signing_keys
