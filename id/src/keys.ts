@@ -75,20 +75,47 @@ async function sealPrivateJwk(env: IdEnv, jwkJson: string): Promise<string> {
 	return `${ENC_PREFIX}${base64UrlEncode(iv)}.${base64UrlEncode(new Uint8Array(cipher))}`;
 }
 
-async function unsealPrivateJwk(env: IdEnv, stored: string): Promise<JsonWebKey> {
+async function unsealPrivateJwk(
+	env: IdEnv,
+	stored: string,
+	wrapKey?: CryptoKey,
+): Promise<JsonWebKey> {
 	if (!stored.startsWith(ENC_PREFIX)) {
 		throw new KeyConfigError("refusing to load unwrapped plaintext signing key from D1");
 	}
-	const wrapKey = await requireWrapKey(env);
+	const key = wrapKey ?? (await requireWrapKey(env));
 	const rest = stored.slice(ENC_PREFIX.length);
 	const dot = rest.indexOf(".");
-	if (dot <= 0) {
+	if (dot <= 0 || rest.indexOf(".", dot + 1) !== -1) {
 		throw new KeyConfigError("malformed encrypted signing key");
 	}
-	const iv = base64UrlDecode(rest.slice(0, dot));
-	const cipher = base64UrlDecode(rest.slice(dot + 1));
-	const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, wrapKey, cipher);
-	return JSON.parse(decoder.decode(plain)) as JsonWebKey;
+	let iv: Uint8Array;
+	let cipher: Uint8Array;
+	try {
+		iv = base64UrlDecode(rest.slice(0, dot));
+		cipher = base64UrlDecode(rest.slice(dot + 1));
+	} catch {
+		throw new KeyConfigError("malformed encrypted signing key encoding");
+	}
+	if (iv.length !== 12 || cipher.length < 16) {
+		throw new KeyConfigError("malformed encrypted signing key envelope");
+	}
+	let plain: ArrayBuffer;
+	try {
+		plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, cipher);
+	} catch {
+		throw new KeyConfigError("failed to decrypt signing key envelope");
+	}
+	let parsed: JsonWebKey;
+	try {
+		parsed = JSON.parse(decoder.decode(plain)) as JsonWebKey;
+	} catch {
+		throw new KeyConfigError("malformed decrypted signing key payload");
+	}
+	if (parsed.kty !== "EC" || parsed.crv !== "P-256" || typeof parsed.d !== "string") {
+		throw new KeyConfigError("invalid decrypted ES256 signing key JWK");
+	}
+	return parsed;
 }
 
 async function generateAndStoreSigningKey(env: IdEnv, now: number): Promise<ActiveSigningKey> {
@@ -136,26 +163,27 @@ async function generateAndStoreSigningKey(env: IdEnv, now: number): Promise<Acti
 	return { kid, privateKey: pair.privateKey, publicJwk };
 }
 
-async function assertNoUnwrappedSigningKeys(env: IdEnv): Promise<void> {
-	const unwrapped = await env.DB.prepare(
-		`SELECT kid FROM signing_keys
-		 WHERE status IN ('active', 'verify_only')
-		   AND private_jwk_json NOT LIKE 'enc:v1:%'
-		 LIMIT 1`,
-	).first<{ kid: string }>();
-	if (unwrapped) {
-		throw new KeyConfigError("refusing to load or rotate unwrapped plaintext signing key from D1");
+async function assertAllSigningKeysSealed(env: IdEnv): Promise<void> {
+	const rows = await env.DB.prepare(
+		`SELECT kid, private_jwk_json FROM signing_keys
+		 WHERE status IN ('active', 'verify_only')`,
+	).all<{ kid: string; private_jwk_json: string }>();
+	const list = rows.results ?? [];
+	if (list.length === 0) return;
+	const wrapKey = await requireWrapKey(env);
+	for (const row of list) {
+		await unsealPrivateJwk(env, row.private_jwk_json, wrapKey);
 	}
 }
 
 /**
  * Returns the active ES256 signing key, rotating automatically past `rotate_after`.
- * Strictly requires `KEY_ENCRYPTION_KEY` and rejects any plaintext private JWK row
- * BEFORE checking `rotate_after` or performing any status transitions.
+ * Strictly requires `KEY_ENCRYPTION_KEY` and validates every non-retired signing key
+ * envelope BEFORE checking `rotate_after` or performing any status transitions.
  */
 export async function getActiveSigningKey(env: IdEnv, now = Date.now()): Promise<ActiveSigningKey> {
 	await requireWrapKey(env);
-	await assertNoUnwrappedSigningKeys(env);
+	await assertAllSigningKeysSealed(env);
 
 	const current = await env.DB.prepare(
 		`SELECT kid, public_jwk_json, private_jwk_json, status, rotate_after, expires_at
@@ -197,10 +225,10 @@ export async function getActiveSigningKey(env: IdEnv, now = Date.now()): Promise
 /**
  * Strictly read-only public JWKS query: never mutates or generates keys as a
  * side effect of an unauthenticated public GET request, and fails closed if any
- * non-retired signing key row is unwrapped plaintext.
+ * non-retired signing key row fails AES-GCM envelope validation.
  */
 export async function getPublicJwks(env: IdEnv, now = Date.now()): Promise<PublicJwk[]> {
-	await assertNoUnwrappedSigningKeys(env);
+	await assertAllSigningKeysSealed(env);
 
 	const rows = await env.DB.prepare(
 		`SELECT public_jwk_json

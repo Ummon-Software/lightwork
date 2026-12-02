@@ -628,4 +628,28 @@ describe("id.lightwork.run OIDC Provider", () => {
 		expect(kids).toContain(first.kid);
 		expect(kids).toContain(second.kid);
 	});
+
+	it("rejects a corrupted enc:v1 envelope before rotation and refuses to publish JWKS", async () => {
+		const testEnv = testEnvWithKey();
+		const first = await getActiveSigningKey(testEnv);
+
+		await testEnv.DB.prepare(
+			"UPDATE signing_keys SET private_jwk_json = 'enc:v1:not-valid-base64.garbage', rotate_after = 1 WHERE kid = ?",
+		)
+			.bind(first.kid)
+			.run();
+
+		await expect(getActiveSigningKey(testEnv)).rejects.toThrow();
+
+		const row = await testEnv.DB.prepare("SELECT status FROM signing_keys WHERE kid = ?")
+			.bind(first.kid)
+			.first<{ status: string }>();
+		expect(row?.status).toBe("active");
+
+		const jwksResp = await productionWorker.fetch(
+			new Request("https://id.lightwork.run/.well-known/jwks.json"),
+			testEnv,
+		);
+		expect(jwksResp.status).toBe(500);
+	});
 });
