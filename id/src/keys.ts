@@ -79,7 +79,7 @@ async function unsealPrivateJwk(
 	env: IdEnv,
 	stored: string,
 	wrapKey?: CryptoKey,
-): Promise<JsonWebKey> {
+): Promise<CryptoKey> {
 	if (!stored.startsWith(ENC_PREFIX)) {
 		throw new KeyConfigError("refusing to load unwrapped plaintext signing key from D1");
 	}
@@ -112,10 +112,20 @@ async function unsealPrivateJwk(
 	} catch {
 		throw new KeyConfigError("malformed decrypted signing key payload");
 	}
-	if (parsed.kty !== "EC" || parsed.crv !== "P-256" || typeof parsed.d !== "string") {
+	if (parsed.kty !== "EC" || parsed.crv !== "P-256" || !parsed.x || !parsed.y || !parsed.d) {
 		throw new KeyConfigError("invalid decrypted ES256 signing key JWK");
 	}
-	return parsed;
+	try {
+		return await crypto.subtle.importKey(
+			"jwk",
+			parsed,
+			{ name: "ECDSA", namedCurve: "P-256" },
+			false,
+			["sign"],
+		);
+	} catch {
+		throw new KeyConfigError("invalid decrypted ES256 signing key material");
+	}
 }
 
 async function generateAndStoreSigningKey(env: IdEnv, now: number): Promise<ActiveSigningKey> {
@@ -194,14 +204,7 @@ export async function getActiveSigningKey(env: IdEnv, now = Date.now()): Promise
 	).first<SigningKeyRow>();
 
 	if (current && current.rotate_after > now) {
-		const privJwk = await unsealPrivateJwk(env, current.private_jwk_json);
-		const privateKey = await crypto.subtle.importKey(
-			"jwk",
-			privJwk,
-			{ name: "ECDSA", namedCurve: "P-256" },
-			false,
-			["sign"],
-		);
+		const privateKey = await unsealPrivateJwk(env, current.private_jwk_json);
 		const publicJwk = JSON.parse(current.public_jwk_json) as PublicJwk;
 		return { kid: current.kid, privateKey, publicJwk };
 	}
